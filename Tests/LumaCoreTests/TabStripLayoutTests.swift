@@ -82,4 +82,46 @@ final class TabStripLayoutTests: XCTestCase {
         XCTAssertEqual(scrolled.scrollOffset(revealing: 2), 2 * TabStripLayout.minimumTabWidth)
         XCTAssertEqual(scrolled.scrollOffset(revealing: 99), toLast, "a tab that does not exist changes nothing")
     }
+
+    // MARK: Dragging a tab
+
+    func testADraggedTabTakesThePlaceUnderItsMiddle() {
+        let layout = strip(4, width: 800)   // tabs 200 wide
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 0), 0)
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 99), 0, "not yet over half of its neighbour")
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 100), 1)
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 600), 3)
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: -500), 0, "past the left end")
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 5000), 3, "past the right end")
+    }
+
+    func testADraggedTabStaysOverTheRowOfTabs() {
+        let few = strip(3, width: 1200)   // tabs 220 wide, the row ends at 660
+        XCTAssertEqual(few.draggedTabX(-40), 0)
+        XCTAssertEqual(few.draggedTabX(900), 440)
+        XCTAssertEqual(few.dropIndex(forDraggedTabAt: 900), 2)
+        let many = strip(15, width: 420, scroll: 100)
+        XCTAssertEqual(many.draggedTabX(9999), 420 - TabStripLayout.minimumTabWidth, "kept inside the strip")
+    }
+
+    func testTheDropPlaceCountsWhatIsScrolledAway() {
+        let layout = strip(15, width: 420, scroll: 96 * 5)
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 0), 5)
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 96 * 2 + 40), 7)
+        XCTAssertEqual(layout.dropIndex(forDraggedTabAt: 96 * 2 + 50), 8)
+    }
+
+    func testHoldingADraggedTabNearAnEndScrollsThatWayOnlyWhenThereIsMore() {
+        let start = strip(15, width: 420)
+        XCTAssertEqual(start.dragScrollStep(pointerX: 200), 0)
+        XCTAssertEqual(start.dragScrollStep(pointerX: 5), 0, "already at the left end")
+        XCTAssertGreaterThan(start.dragScrollStep(pointerX: 415), 0)
+        let end = strip(15, width: 420, scroll: 99_999)
+        XCTAssertEqual(end.dragScrollStep(pointerX: 415), 0, "already at the right end")
+        XCTAssertLessThan(end.dragScrollStep(pointerX: 5), 0)
+        XCTAssertLessThan(end.dragScrollStep(pointerX: 10), 0)
+        XCTAssertGreaterThan(abs(end.dragScrollStep(pointerX: -100)), abs(end.dragScrollStep(pointerX: 20)), "faster further past the end")
+        XCTAssertLessThanOrEqual(abs(end.dragScrollStep(pointerX: -10_000)), 12)
+        XCTAssertEqual(strip(3, width: 1200).dragScrollStep(pointerX: 1199), 0, "nothing to scroll when all fit")
+    }
 }

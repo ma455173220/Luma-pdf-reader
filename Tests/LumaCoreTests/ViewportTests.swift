@@ -105,6 +105,28 @@ final class ViewportTests: XCTestCase {
         }
     }
 
+    func testMovingATabShiftsOnlyTheTabsBetween() {
+        // 0 1 2 3 4 with tab 1 moved to place 3: 0 2 3 1 4.
+        XCTAssertEqual((0..<5).map { TabList.place(of: $0, movingFrom: 1, to: 3) }, [0, 3, 1, 2, 4])
+        // And tab 3 moved back to place 1: 0 3 1 2 4.
+        XCTAssertEqual((0..<5).map { TabList.place(of: $0, movingFrom: 3, to: 1) }, [0, 2, 3, 1, 4])
+        XCTAssertEqual((0..<3).map { TabList.place(of: $0, movingFrom: 2, to: 2) }, [0, 1, 2])
+    }
+
+    func testMovingATabMatchesMovingItInAList() {
+        for count in 1...6 {
+            for from in 0..<count {
+                for to in 0..<count {
+                    var list = Array(0..<count)
+                    list.insert(list.remove(at: from), at: to)
+                    for index in 0..<count {
+                        XCTAssertEqual(list[TabList.place(of: index, movingFrom: from, to: to)], index, "count \(count), \(from) → \(to)")
+                    }
+                }
+            }
+        }
+    }
+
     func testOutOfRangeInputsAreTolerated() {
         XCTAssertEqual(TabList.selection(afterClosing: 9, selected: 1, count: 3), 1)
         XCTAssertEqual(TabList.selection(afterClosing: -1, selected: 5, count: 3), 1)

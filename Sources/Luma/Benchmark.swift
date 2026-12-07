@@ -11,6 +11,10 @@ import PDFKit
 ///                      half a second each, then two more readings. The same steps can be scripted
 ///                      in Skim, which makes this the mode to use when comparing the two.
 ///   LUMA_BENCH=tabs    several documents: shows each tab in turn, then one reading
+///   LUMA_BENCH=tabdrag three or more documents: with mouse events, a click on a tab, then the first tab
+///                      dragged to the last place (a picture while held, with LUMA_SNAPSHOTS), then held at
+///                      the right end of the strip while it scrolls (when the tabs do not all fit); prints
+///                      the order of the tabs after each step
 ///   LUMA_BENCH=sleep   several documents: pages through each tab in turn, a reading; puts the background
 ///                      tabs to sleep, a reading; wakes the first (left on its third page), a reading
 ///   LUMA_BENCH=sidebar one document: readings with the sidebar showing thumbnails, then the outline, then
@@ -106,8 +110,8 @@ enum Benchmark {
 
     static func startIfRequested(_ reader: ReaderWindowController) {
         guard let mode = ProcessInfo.processInfo.environment["LUMA_BENCH"] else { return }
-        guard ["single", "outline", "paging", "tabs", "tour", "overlays", "sidebar", "marks", "pages", "pagesclose", "sleep", "pin", "figures", "refresh", "previews", "search", "extras", "closing", "everything", "demo"].contains(mode) else {
-            print("LUMA_BENCH=\(mode) is not a mode. Use single, outline, paging, tabs, tour, overlays, sidebar, marks, pages, pagesclose, sleep, pin, figures, refresh, previews, search, extras, closing or everything.")
+        guard ["single", "outline", "paging", "tabs", "tour", "overlays", "sidebar", "marks", "pages", "pagesclose", "sleep", "pin", "figures", "refresh", "previews", "search", "extras", "closing", "everything", "demo", "tabdrag"].contains(mode) else {
+            print("LUMA_BENCH=\(mode) is not a mode. Use single, outline, paging, tabs, tour, overlays, sidebar, marks, pages, pagesclose, sleep, pin, figures, refresh, previews, search, extras, closing, everything or tabdrag.")
             exit(2)
         }
         // Documents are read in the background; nothing can be measured until they are all open.
@@ -131,6 +135,11 @@ enum Benchmark {
 
         if mode == "marks" {
             marks(reader)
+            return
+        }
+
+        if mode == "tabdrag" {
+            tabDrag(reader)
             return
         }
 
@@ -709,6 +718,39 @@ enum Benchmark {
               let frame = reader.window.contentView?.superview, let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { return }
         frame.cacheDisplay(in: frame.bounds, to: rep)
         if let png = rep.representation(using: .png, properties: [:]) { try? png.write(to: folder.appendingPathComponent("\(name).png")) }
+    }
+
+    /// LUMA_BENCH=tabdrag: dragging tabs to another place, with mouse events on the strip.
+    private static func tabDrag(_ reader: ReaderWindowController) {
+        let strip = reader.debugTabStrip
+        func show(_ name: String) {
+            print("  \(name): selected=\(reader.selectedIndex) \(strip.debugState) order: \(reader.debugTabOrder)")
+            fflush(stdout)
+            snapshot(reader, name)
+        }
+        let last = reader.sessions.count - 1
+        let steps: [(String, () -> Void)] = [
+            ("d0-opened", { reader.select(0) }),
+            ("d1-clicked-second-order-unchanged", { strip.debugPress(1, dragTo: nil); strip.debugLetGo() }),
+            ("d2-first-held-over-the-last-visible", {
+                strip.debugPress(0, dragTo: strip.bounds.width - TabStripLayout.dragScrollZone - 30)
+            }),
+            ("d3-let-go", { strip.debugLetGo() }),
+            ("d4-held-at-the-right-end", { strip.debugPress(0, dragTo: strip.bounds.width - 4) }),
+            ("d5-after-1.5s-held", {}),
+            ("d6-let-go", { strip.debugLetGo() }),
+            ("d7-memory", { report("after dragging tabs") }),
+        ]
+        print("  (\(last + 1) tabs; the strip is \(Int(strip.bounds.width)) pt wide)")
+        func run(_ index: Int) {
+            guard index < steps.count else { exit(0) }
+            steps[index].1()
+            after(index == 5 ? 1.5 : 0.6) {
+                show(steps[index].0)
+                after(0.3) { run(index + 1) }
+            }
+        }
+        after(1.5) { run(0) }
     }
 
     /// LUMA_BENCH=marks: the marking and saving walk-through, with memory readings around it.

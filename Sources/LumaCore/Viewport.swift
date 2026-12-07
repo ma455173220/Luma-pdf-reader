@@ -29,4 +29,13 @@ public enum TabList {
         // Closing the selected tab moves to the one that takes its place, or to the new last one.
         return min(max(selected, 0), remaining - 1)
     }
+
+    /// Where the tab now at `index` sits once the tab at `from` is moved to `to` (the others close
+    /// up behind it and make room in front of it). Also where it is drawn while that tab is dragged.
+    public static func place(of index: Int, movingFrom from: Int, to: Int) -> Int {
+        if index == from { return to }
+        if from < to, index > from, index <= to { return index - 1 }
+        if to < from, index >= to, index < from { return index + 1 }
+        return index
+    }
 }

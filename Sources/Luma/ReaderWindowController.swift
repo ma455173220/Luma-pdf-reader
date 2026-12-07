@@ -187,6 +187,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
 
         tabStrip.onSelect = { [weak self] index in self?.select(index) }
         tabStrip.onClose = { [weak self] index in self?.close(index) }
+        tabStrip.onMove = { [weak self] from, to in self?.moveTab(from, to: to) }
 
         // The vertical scroller is always there. Where the system shows scrollers permanently, one
         // that came and went would change the page width, the width would change the page height,
@@ -614,6 +615,16 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         sessions.remove(at: index)
         selectedIndex = next ?? 0
         refresh()
+    }
+
+    /// Puts a tab dragged in the strip at its new place. The same document stays in front; nothing
+    /// else changes, so nothing is read again.
+    func moveTab(_ from: Int, to: Int) {
+        guard sessions.indices.contains(from), sessions.indices.contains(to), from != to, isFree else { return }
+        sessions.insert(sessions.remove(at: from), at: to)
+        selectedIndex = TabList.place(of: selectedIndex, movingFrom: from, to: to)
+        tabStrip.titles = sessions.map(\.tabTitle)
+        tabStrip.selectedIndex = selectedIndex
     }
 
     @objc func closeCurrentTab(_ sender: Any?) {
@@ -2571,6 +2582,9 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         "preview=\(links?.isShowingPreview ?? false) lens=\(magnifier?.isShowingLens ?? false) "
             + "back=\(current?.history.canGoBack ?? false) forward=\(current?.history.canGoForward ?? false)"
     }
+
+    var debugTabStrip: TabStripView { tabStrip }
+    var debugTabOrder: String { sessions.map { String($0.title.prefix(12)) }.joined(separator: " | ") }
 
     /// One line describing what the window is showing, for the benchmark's log.
     var debugSummary: String {

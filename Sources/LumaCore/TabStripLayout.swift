@@ -65,4 +65,33 @@ public struct TabStripLayout: Equatable {
         if left + tabWidth > offset + width { offset = left + tabWidth - width }
         return min(max(offset, 0), maximumScrollOffset)
     }
+
+    // MARK: Dragging a tab to another place
+
+    /// Where a dragged tab may be drawn: its left edge kept inside the strip and over the row of tabs.
+    public func draggedTabX(_ x: CGFloat) -> CGFloat {
+        let furthest = min(width, CGFloat(count) * tabWidth - scrollOffset) - tabWidth
+        return min(max(x, 0), max(0, furthest))
+    }
+
+    /// The place a dragged tab whose left edge is at `x` would take if let go: the place under its
+    /// middle, so it changes places with a neighbour once it covers half of it.
+    public func dropIndex(forDraggedTabAt x: CGFloat) -> Int {
+        guard count > 0, tabWidth > 0 else { return 0 }
+        let middle = draggedTabX(x) + tabWidth / 2 + scrollOffset
+        return min(max(Int((middle / tabWidth).rounded(.down)), 0), count - 1)
+    }
+
+    /// Width at either end of the strip where holding a dragged tab scrolls the strip that way.
+    public static let dragScrollZone: CGFloat = 24
+
+    /// How far to scroll on one tick (a sixtieth of a second) while a tab is dragged with the pointer
+    /// at `pointerX`: towards the end it is held near, faster the further in or past it, and not at all
+    /// when there is nothing more to scroll that way.
+    public func dragScrollStep(pointerX: CGFloat) -> CGFloat {
+        let zone = TabStripLayout.dragScrollZone
+        if pointerX < zone, scrollOffset > 0 { return -min(12, 2 + (zone - pointerX) / 4) }
+        if pointerX > width - zone, scrollOffset < maximumScrollOffset { return min(12, 2 + (pointerX - width + zone) / 4) }
+        return 0
+    }
 }
