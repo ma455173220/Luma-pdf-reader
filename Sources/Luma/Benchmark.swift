@@ -16,7 +16,8 @@ import PDFKit
 ///   LUMA_BENCH=sidebar one document: readings with the sidebar showing thumbnails, then the outline, then
 ///                      folded away again; then during and after a search for a common word
 ///   LUMA_BENCH=marks   one document, which it CHANGES: selects text with real mouse events, marks it,
-///                      saves, changes and deletes marks, saves again. Only ever give it a copy.
+///                      saves, changes and deletes marks, saves again; places a sticky note in the margin
+///                      and recolours it. Only ever give it a copy.
 ///                      With LUMA_PRINT_TO=<path>, also prints, before the first save, to that PDF file.
 ///   LUMA_BENCH=pages   one document, which it CHANGES: from the thumbnails, turns a page, takes one out,
 ///                      drags one with mouse events, inserts the file LUMA_INSERT (another PDF), undoes and
@@ -744,6 +745,27 @@ enum Benchmark {
             ("m14-saved-again", { reader.saveDocument(nil) }),
             ("m15-struck-through-green", { reader.debugDrag(across: line(20)); reader.debugClickInMarkupPanel("Green"); reader.debugClickInMarkupPanel("Strikethrough") }),
             ("m16-saved-third-time", { reader.saveDocument(nil) }),
+            // A sticky note in the left margin beside a line: the button, a click there, words, 完成.
+            ("m17-note-button", { reader.toggleAddNote(nil); print("  (placing a note: \(reader.isPlacingNote))") }),
+            ("m18-note-placed", {
+                reader.debugClick(at: NSPoint(x: line(10).minX - 24, y: line(10).midY))
+                print("  (placing a note after the click: \(reader.isPlacingNote))")
+                reader.debugMarkupPanel(note: "独立便签 note")
+            }),
+            ("m19-note-done", { reader.debugPressDone() }),
+            ("m20-saved-fourth-time", { reader.saveDocument(nil) }),
+            ("m21-note-clicked-made-blue", { reader.debugClick(at: NSPoint(x: line(10).minX - 24, y: line(10).midY)); reader.debugClickInMarkupPanel("Blue") }),
+            ("m22-saved-fifth-time", { reader.saveDocument(nil) }),
+            // Dragged down past a few lines, then saved: the file must have it in its new place.
+            ("m23-note-dragged-down", {
+                print("  (before: \(reader.debugStickyNotes))")
+                reader.debugDrag(from: NSPoint(x: line(10).minX - 24, y: line(10).midY), to: NSPoint(x: line(10).minX - 24, y: line(13).midY))
+                print("  (after: \(reader.debugStickyNotes))")
+            }),
+            ("m24-saved-sixth-time", { reader.saveDocument(nil) }),
+            ("m25-note-clicked-after-moving", { reader.debugClick(at: NSPoint(x: line(10).minX - 24, y: line(13).midY)) }),
+            // The thumbnails show no note: 知白 paints its own only on the page itself.
+            ("m26-thumbnails", { reader.showSidebar(.thumbnails) }),
         ]
         // LUMA_MARKS_STEPS=n stops after the first n steps, to see what each one costs.
         let stepCount = min(steps.count, Int(ProcessInfo.processInfo.environment["LUMA_MARKS_STEPS"] ?? "") ?? steps.count)
@@ -770,7 +792,8 @@ enum Benchmark {
                         for a in reread.page(at: i)?.annotations ?? [] where MarkupEditor.isMark(a) {
                             let c = a.color.usingColorSpace(.sRGB) ?? a.color
                             found.append("p\(i + 1) \(a.type ?? "?") rgb(\(String(format: "%.2f,%.2f,%.2f", c.redComponent, c.greenComponent, c.blueComponent)))"
-                                         + (a.contents.map { " note=\"\($0)\"" } ?? ""))
+                                         + (a.contents.map { " note=\"\($0)\"" } ?? "")
+                                         + (MarkupEditor.isStickyNote(a) ? " at [\(Int(a.bounds.minX)),\(Int(a.bounds.minY))]" : ""))
                         }
                     }
                     print("  file read afresh: [\(found.joined(separator: "; "))]")

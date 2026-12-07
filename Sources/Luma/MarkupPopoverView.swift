@@ -7,6 +7,7 @@ import LumaCore
 /// For new text: a highlighter, an underline and a strikethrough button make the mark at once, in the colour that
 /// is ringed; the colours only choose which (yellow until another is picked); a note can be added.
 /// For an existing mark: a colour recolours it, the note can be changed, and it can be deleted.
+/// For a sticky note (new or existing): the colours and the note, open at once; an existing one can be deleted.
 final class MarkupPopoverView: NSView, NSTextViewDelegate {
     enum Mode {
         /// For new text, with the colour new marks get.
@@ -15,6 +16,10 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
         case edit(colour: MarkColour?, note: String)
         /// The document cannot take marks; the panel only says why.
         case blocked(String)
+        /// A sticky note about to be placed, in this colour: 完成 places it with the note written.
+        case newNote(colour: MarkColour)
+        /// A sticky note already on the page, with its colour and note.
+        case editNote(colour: MarkColour?, note: String)
     }
 
     static let barHeight: CGFloat = 40
@@ -44,7 +49,8 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
         self.mode = mode
         switch mode {
         case .create(let colour): self.colour = colour
-        case .edit(let colour, _): self.colour = colour
+        case .edit(let colour, _), .editNote(let colour, _): self.colour = colour
+        case .newNote(let colour): self.colour = colour
         case .blocked: self.colour = nil
         }
         super.init(frame: NSRect(x: 0, y: 0, width: MarkupPopoverView.width(for: mode), height: MarkupPopoverView.barHeight))
@@ -60,7 +66,7 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
         // Three buttons that make a mark, the colours and the note button (one button wider since
         // strikethrough came in, which had pushed the note button out of sight).
         case .create: return 266
-        case .edit: return 250
+        case .edit, .newNote, .editNote: return 250
         case .blocked: return 330
         }
     }
@@ -101,10 +107,19 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
             dots.append(dot)
             row.addArrangedSubview(dot)
         }
-        row.addArrangedSubview(divider())
-        row.addArrangedSubview(symbolButton("text.bubble", L("Note"), #selector(openNote)))
-        if case .edit = mode {
+        switch mode {
+        case .newNote:
+            // The note area opens at once; there is nothing else to choose.
+            break
+        case .editNote:
+            row.addArrangedSubview(divider())
             row.addArrangedSubview(symbolButton("trash", L("Delete"), #selector(deleteMark)))
+        default:
+            row.addArrangedSubview(divider())
+            row.addArrangedSubview(symbolButton("text.bubble", L("Note"), #selector(openNote)))
+            if case .edit = mode {
+                row.addArrangedSubview(symbolButton("trash", L("Delete"), #selector(deleteMark)))
+            }
         }
     }
 
@@ -153,7 +168,7 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
         text.font = .systemFont(ofSize: 12)
         text.autoresizingMask = [.width]
         text.delegate = self
-        if case .edit(_, let note) = mode { text.string = note }
+        text.string = originalNote
         scroll.documentView = text
         addSubview(scroll)
         let done = NSButton(title: L("Done"), target: self, action: #selector(finishNote))
@@ -169,10 +184,23 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
         window?.makeFirstResponder(text)
     }
 
-    /// 完成: for an existing mark, keeps the note; for new text, makes a highlight carrying it.
+    /// 完成: for an existing mark, keeps the note; for new text, makes a highlight carrying it; for a
+    /// new sticky note, places it.
     @objc private func finishNote() {
         let text = noteView?.string ?? ""
-        if case .create = mode { onMark?(.highlight, colour ?? .yellow, text) } else { onNote?(text) }
+        switch mode {
+        case .create: onMark?(.highlight, colour ?? .yellow, text)
+        case .newNote: onMark?(.note, colour ?? .yellow, text)
+        default: onNote?(text)
+        }
+    }
+
+    /// The note the panel opened with.
+    private var originalNote: String {
+        switch mode {
+        case .edit(_, let note), .editNote(_, let note): return note
+        default: return ""
+        }
     }
 
     func undoManager(for view: NSTextView) -> UndoManager? { noteUndo }
@@ -185,7 +213,11 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
 
     /// Opens the note area at once when an existing mark already has a note.
     func showNoteIfAny() {
-        if case .edit(_, let note) = mode, !note.isEmpty { openNote() }
+        switch mode {
+        case .newNote, .editNote: openNote()
+        case .edit(_, let note) where !note.isEmpty: openNote()
+        default: break
+        }
     }
 
     /// The note typed so far, if the note area is open.
@@ -194,8 +226,7 @@ final class MarkupPopoverView: NSView, NSTextViewDelegate {
     /// The panel is going away without 完成 being pressed: a note that was typed or changed is kept anyway.
     func finishNoteIfChanged() {
         guard let text = noteView?.string else { return }
-        var original = ""
-        if case .edit(_, let note) = mode { original = note }
+        let original = originalNote
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard typed != original.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         finishNote()

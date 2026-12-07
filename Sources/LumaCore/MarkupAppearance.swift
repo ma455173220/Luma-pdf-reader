@@ -34,7 +34,7 @@ public struct MarkupQuad: Equatable {
     }
 }
 
-/// How a highlight, underline or strikethrough is drawn, written into the file with it, so that every reader shows
+/// How a highlight, underline, strikethrough or note is drawn, written into the file with it, so that every reader shows
 /// it the same way instead of each improvising its own.
 public enum MarkupAppearance {
     public struct Drawing: Equatable {
@@ -118,6 +118,27 @@ public enum MarkupAppearance {
             lines.append("\(c(red)) \(c(green)) \(c(blue)) rg")
             for b in boxes { lines.append("\(number(b.minX)) \(number(b.minY)) \(number(b.width)) \(number(b.height)) re") }
             lines.append("f")
+        case .note:
+            // A speech bubble in the note's colour, edged and lined in a deeper shade of it, the way 知白
+            // shows notes on screen, filling the note's square (its own rectangle, for a note already in
+            // the file). PDF measures upwards, so the tail hangs from the bottom.
+            let square = frame ?? bounds
+            let ink = [red, green, blue].map { c(min(max($0, 0), 1) * 0.45) }.joined(separator: " ")
+            let x0 = square.minX + square.width * 0.06, x1 = square.maxX - square.width * 0.06
+            let y1 = square.maxY - square.height * 0.08, y0 = y1 - square.height * 0.66
+            let w = x1 - x0, h = y1 - y0, r = h * 0.25, k = r * 0.5523
+            func p(_ x: CGFloat, _ y: CGFloat) -> String { "\(number(x)) \(number(y))" }
+            lines.append("\(c(red)) \(c(green)) \(c(blue)) rg \(ink) RG \(number(max(0.5, square.width / 16))) w 1 j")
+            lines.append("\(p(x0 + r, y0)) m \(p(x1 - r, y0)) l \(p(x1 - r + k, y0)) \(p(x1, y0 + r - k)) \(p(x1, y0 + r)) c")
+            lines.append("\(p(x1, y1 - r)) l \(p(x1, y1 - r + k)) \(p(x1 - r + k, y1)) \(p(x1 - r, y1)) c")
+            lines.append("\(p(x0 + r, y1)) l \(p(x0 + r - k, y1)) \(p(x0, y1 - r + k)) \(p(x0, y1 - r)) c")
+            lines.append("\(p(x0, y0 + r)) l \(p(x0, y0 + r - k)) \(p(x0 + r - k, y0)) \(p(x0 + r, y0)) c h")
+            lines.append("\(p(x0 + w * 0.22, y0 + 0.5)) m \(p(x0 + w * 0.18, square.minY + square.height * 0.04)) l \(p(x0 + w * 0.48, y0 + 0.5)) l h B")
+            lines.append("\(number(max(0.5, square.width / 14))) w 1 J")
+            for (fraction, length) in [(0.38, 0.62), (0.62, 0.42)] as [(CGFloat, CGFloat)] {
+                let y = y1 - h * fraction
+                lines.append("\(p(x0 + w * 0.2, y)) m \(p(x0 + w * (0.2 + length), y)) l S")
+            }
         case .underline, .strikeOut:
             // A line a little inside the bottom edge of the text (through its middle for a
             // strikethrough), as thick as a fraction of the line's height. Where the corners do not

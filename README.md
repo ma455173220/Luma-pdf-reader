@@ -30,7 +30,8 @@ up on Google Scholar.
 
 <img src="docs/media/annotations.gif" width="820" alt="Highlighting, underlining, strikethrough and a note">
 
-Highlight, underline or strike through text in four colours and add notes. They are saved as
+Highlight, underline or strike through text in four colours and add notes, or place a note
+anywhere on the page from the toolbar and drag it where you like. They are saved as
 ordinary PDF annotations inside the file, so other readers such as Preview see them. Saving only
 adds to the end of the file and never rewrites what is already there.
 

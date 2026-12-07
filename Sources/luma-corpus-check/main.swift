@@ -510,7 +510,10 @@ for (index, path) in paths.enumerated() {
         // The last of them a strikethrough, so that each file also carries one through the later saves.
         var strike = mark(facts.pageCount - 1, "知白 CCC", slot: 2)
         strike.kind = .strikeOut
-        let laterMarks = [mark(facts.pageCount / 2, "知白 BB", slot: 1), strike]
+        // And a standalone note (a sticky note, not on text) on the first page, its own square.
+        var note = mark(0, "知白 便签", slot: 3)
+        note = Mark(page: note.page, rect: CGRect(x: note.rect.minX, y: note.rect.minY, width: 24, height: 24), note: note.note, kind: .note)
+        let laterMarks = [mark(facts.pageCount / 2, "知白 BB", slot: 1), strike, note]
         let second: Data
         do {
             second = try PDFAppendWriter.appending(laterMarks.map(addition), to: first)
@@ -542,15 +545,19 @@ for (index, path) in paths.enumerated() {
         // Third save: change one mark the writer put there, delete another. The writer finds them
         // by kind and rectangle; the rectangle in the file is the drawing's.
         func key(_ m: Mark) -> ExistingMarkup {
-            ExistingMarkup(kind: .highlight, rect: MarkupAppearance.drawing(kind: .highlight, quads: [MarkupQuad(m.rect)], red: 1, green: 0.92, blue: 0.23).bounds)
+            ExistingMarkup(kind: m.kind, rect: m.written)
         }
         let changedFirst = Mark(page: firstMark.page, rect: firstMark.rect, note: "知白 A 改")
+        // The note is also moved to the right, as a drag does.
+        let changedNote = Mark(page: note.page, rect: note.rect.offsetBy(dx: 30, dy: 0), note: "知白 便签 改", kind: .note)
         do {
             let third = try PDFAppendWriter.applying([
                 .modify(page: firstMark.page, original: key(firstMark), colour: MarkupColour(red: 0.45, green: 0.7, blue: 1), note: .set(changedFirst.note)),
                 .remove(page: laterMarks[0].page, original: key(laterMarks[0])),
+                .modify(page: note.page, original: key(note), colour: MarkupColour(red: 0.45, green: 0.85, blue: 0.45), note: .set(changedNote.note),
+                        moveTo: changedNote.rect),
             ], to: second)
-            problems += check(originalURL: url, original: original, result: third, marks: [changedFirst, laterMarks[1]],
+            problems += check(originalURL: url, original: original, result: third, marks: [changedFirst, laterMarks[1], changedNote],
                               scratch: scratch, mupdfHelper: mupdfHelper, tag: "\(index)c").map { "after 3rd save (change, delete) — \($0)" }
             if !(third.prefix(second.count) == second) { problems.append("3rd save did not preserve the 2nd save's bytes") }
         } catch {

@@ -99,11 +99,14 @@ final class PageCanvasView: NSView, NSMenuItemValidation {
         }
     }
 
+    /// The side of a note sign, and of a sticky note's icon, on the canvas: they are the same size.
+    private var noteSignSize: CGFloat { min(28, max(18, 11 * layout.scale)) }
+
     /// Where the note sign of a mark goes: just past the end of its first line, a little raised, so it
     /// sits in the margin or the gap between columns rather than on the text.
     func noteSignRect(for annotation: PDFAnnotation, pageFrame frame: CGRect, page: PDFPage) -> CGRect {
         let box = PageGeometry.canvasRect(forPageRect: annotation.bounds, pageFrame: frame, page: page)
-        let size = min(28, max(18, 11 * layout.scale))
+        let size = noteSignSize
         // Kept on the page, so that it is drawn whole and can be clicked even near the page's edges.
         let x = min(box.maxX + 3, frame.maxX - size)
         let y = max(box.minY - size * 0.5, frame.minY)
@@ -115,46 +118,121 @@ final class PageCanvasView: NSView, NSMenuItemValidation {
         guard let document, let index = layout.pageIndex(atY: point.y), let page = document.page(at: index) else { return nil }
         let frame = layout.frames[index]
         return page.annotations.last { annotation in
-            MarkupEditor.isMark(annotation) && !(annotation.contents ?? "").isEmpty
+            MarkupEditor.hasNoteSign(annotation)
                 && noteSignRect(for: annotation, pageFrame: frame, page: page).insetBy(dx: -3, dy: -3).contains(point)
         }
     }
 
-    /// A speech bubble beside every highlight or underline that carries a note: filled with the
-    /// mark's colour, outlined and lined in a deeper shade of it, so it shows on white and on colour.
-    private func paintNoteMarkers(onPage page: PDFPage, frame: CGRect) {
-        for annotation in page.annotations where MarkupEditor.isMark(annotation) && !(annotation.contents ?? "").isEmpty {
-            let rect = noteSignRect(for: annotation, pageFrame: frame, page: page)
-            let fill = annotation.color.usingColorSpace(.sRGB) ?? annotation.color
-            let ink = fill.blended(withFraction: 0.6, of: .black) ?? .darkGray
-            // The bubble's body, then its tail at the bottom left. The canvas is measured from the top.
-            let body = rect.insetBy(dx: rect.width * 0.06, dy: 0)
-            let bodyRect = CGRect(x: body.minX, y: body.minY + body.height * 0.08, width: body.width, height: body.height * 0.66)
-            let bubble = NSBezierPath(roundedRect: bodyRect, xRadius: bodyRect.height * 0.25, yRadius: bodyRect.height * 0.25)
-            let tail = NSBezierPath()
-            tail.move(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.22, y: bodyRect.maxY - 0.5))
-            tail.line(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.18, y: rect.maxY - rect.height * 0.04))
-            tail.line(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.48, y: bodyRect.maxY - 0.5))
-            tail.close()
-            bubble.append(tail)
-            fill.setFill()
-            bubble.fill()
-            ink.setStroke()
-            bubble.lineWidth = max(1, rect.width / 16)
-            bubble.lineJoinStyle = .round
-            bubble.stroke()
-            // Two lines of "writing" inside.
-            let lines = NSBezierPath()
-            for (fraction, length) in [(0.38, 0.62), (0.62, 0.42)] {
-                let y = bodyRect.minY + bodyRect.height * fraction
-                lines.move(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.2, y: y))
-                lines.line(to: NSPoint(x: bodyRect.minX + bodyRect.width * (0.2 + length), y: y))
-            }
-            lines.lineWidth = max(1, rect.width / 14)
-            lines.lineCapStyle = .round
-            lines.stroke()
+    // MARK: Sticky notes
+
+    /// The icon of a sticky note on the canvas: a note sign's size, centred on the note's square.
+    func stickyNoteIconRect(for annotation: PDFAnnotation, pageFrame frame: CGRect, page: PDFPage) -> CGRect {
+        let box = PageGeometry.canvasRect(forPageRect: annotation.bounds, pageFrame: frame, page: page)
+        return iconRect(centredOn: NSPoint(x: box.midX, y: box.midY))
+    }
+
+    func iconRect(centredOn point: NSPoint) -> CGRect {
+        let size = noteSignSize
+        return CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
+    }
+
+    /// The sticky note whose icon is under a point of the canvas, if any: the topmost.
+    func stickyNote(at point: NSPoint) -> PDFAnnotation? {
+        guard let document, let index = layout.pageIndex(atY: point.y), let page = document.page(at: index) else { return nil }
+        let frame = layout.frames[index]
+        return page.annotations.last { annotation in
+            StickyNotes.isDrawnByLuma(annotation) && annotation !== draggedNote
+                && stickyNoteIconRect(for: annotation, pageFrame: frame, page: page).insetBy(dx: -3, dy: -3).contains(point)
         }
     }
+
+    /// The note being dragged: drawn on a small view of its own above the pages, as the selection is,
+    /// so that the pages are not repainted for every move of the drag.
+    private(set) var draggedNote: PDFAnnotation?
+    private let dragIcon = NoteIconView()
+    /// The note about to be placed, shown where it will go while its words are written.
+    private let pendingIcon = NoteIconView()
+
+    func beginDragging(_ note: PDFAnnotation, iconAt rect: CGRect) {
+        draggedNote = note
+        show(dragIcon, at: rect, colour: note.color)
+        setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
+    }
+
+    func moveDraggedIcon(to rect: CGRect) { dragIcon.frame = rect }
+
+    func endDragging(iconAt rect: CGRect) {
+        draggedNote = nil
+        dragIcon.isHidden = true
+        setNeedsDisplay(rect.insetBy(dx: -4, dy: -4))
+    }
+
+    func showPendingNote(iconAt rect: CGRect, colour: NSColor) { show(pendingIcon, at: rect, colour: colour) }
+
+    func setPendingNoteColour(_ colour: NSColor) { pendingIcon.colour = colour }
+
+    func hidePendingNote() { pendingIcon.isHidden = true }
+
+    private func show(_ icon: NoteIconView, at rect: CGRect, colour: NSColor) {
+        if icon.superview == nil { addSubview(icon) }
+        icon.frame = rect
+        icon.colour = colour
+        icon.isHidden = false
+    }
+
+    /// A speech bubble beside every highlight or underline that carries a note, and for every sticky
+    /// note 知白 draws.
+    private func paintNoteMarkers(onPage page: PDFPage, frame: CGRect) {
+        for annotation in page.annotations {
+            if MarkupEditor.hasNoteSign(annotation) {
+                PageCanvasView.paintBubble(in: noteSignRect(for: annotation, pageFrame: frame, page: page), colour: annotation.color)
+            } else if StickyNotes.isDrawnByLuma(annotation), annotation !== draggedNote {
+                PageCanvasView.paintBubble(in: stickyNoteIconRect(for: annotation, pageFrame: frame, page: page), colour: annotation.color)
+            }
+        }
+    }
+
+    /// A speech bubble filling `rect` (measured from the top): filled with the colour, outlined and
+    /// lined in a deeper shade of it, so it shows on white and on colour.
+    static func paintBubble(in rect: CGRect, colour: NSColor) {
+        let fill = colour.usingColorSpace(.sRGB) ?? colour
+        let ink = fill.blended(withFraction: 0.6, of: .black) ?? .darkGray
+        // The bubble's body, then its tail at the bottom left.
+        let body = rect.insetBy(dx: rect.width * 0.06, dy: 0)
+        let bodyRect = CGRect(x: body.minX, y: body.minY + body.height * 0.08, width: body.width, height: body.height * 0.66)
+        let bubble = NSBezierPath(roundedRect: bodyRect, xRadius: bodyRect.height * 0.25, yRadius: bodyRect.height * 0.25)
+        let tail = NSBezierPath()
+        tail.move(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.22, y: bodyRect.maxY - 0.5))
+        tail.line(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.18, y: rect.maxY - rect.height * 0.04))
+        tail.line(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.48, y: bodyRect.maxY - 0.5))
+        tail.close()
+        bubble.append(tail)
+        fill.setFill()
+        bubble.fill()
+        ink.setStroke()
+        bubble.lineWidth = max(1, rect.width / 16)
+        bubble.lineJoinStyle = .round
+        bubble.stroke()
+        // Two lines of "writing" inside.
+        let lines = NSBezierPath()
+        for (fraction, length) in [(0.38, 0.62), (0.62, 0.42)] {
+            let y = bodyRect.minY + bodyRect.height * fraction
+            lines.move(to: NSPoint(x: bodyRect.minX + bodyRect.width * 0.2, y: y))
+            lines.line(to: NSPoint(x: bodyRect.minX + bodyRect.width * (0.2 + length), y: y))
+        }
+        lines.lineWidth = max(1, rect.width / 14)
+        lines.lineCapStyle = .round
+        lines.stroke()
+    }
+
+    /// The pointer while a note is being placed: a small note, its middle where the note will go.
+    static let noteCursor: NSCursor = {
+        let image = NSImage(size: NSSize(width: 20, height: 20), flipped: true) { rect in
+            PageCanvasView.paintBubble(in: rect.insetBy(dx: 1, dy: 1), colour: MarkColour.yellow.color)
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 10, y: 10))
+    }()
 
     /// Marks the search matches on a page: all of them lightly, the one the reader is on strongly.
     /// Multiplying the colour into the page keeps the text underneath readable.
@@ -286,5 +364,19 @@ private final class SelectionOverlayView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.selectedTextBackgroundColor.withAlphaComponent(0.7).setFill()
         rects.forEach { $0.fill() }
+    }
+}
+
+/// A note's icon on a small view of its own: the note being dragged, or the one about to be placed.
+final class NoteIconView: NSView {
+    var colour: NSColor = MarkColour.yellow.color { didSet { needsDisplay = true } }
+
+    override var isFlipped: Bool { true }
+
+    // Clicks and drags go to the page beneath.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        PageCanvasView.paintBubble(in: bounds, colour: colour)
     }
 }

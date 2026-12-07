@@ -204,6 +204,85 @@ final class AppendWriterChangeTests: XCTestCase {
         XCTAssertFalse(annotations(thrice).contains { $0.type == "StrikeOut" })
     }
 
+    // MARK: Standalone notes
+
+    private let noteSquare = CGRect(x: 300, y: 500, width: 24, height: 24)
+
+    func testANoteIsSavedAsAStickyNoteWithItsOwnDrawing() throws {
+        let original = MiniPDF().classic()
+        let once = [UInt8](try PDFAppendWriter.appending([MarkupAddition(pageIndex: 0, kind: .note, lineRects: [noteSquare],
+                                                                         red: 1, green: 0.92, blue: 0.23, note: "页边便签")], to: Data(original)))
+        XCTAssertEqual(Array(once.prefix(original.count)), original)
+        let note = try XCTUnwrap(annotations(once).first { $0.type == "Text" && $0.contents == "页边便签" }, "a standard sticky note, which other readers show")
+        XCTAssertEqual(note.bounds, noteSquare, "the note's square is its rectangle, not enlarged")
+        XCTAssertTrue(annotations(once).contains { $0.type == "Text" && $0.contents == "old note" }, "the file's own note untouched")
+        // Strictly read: no lines of text, the comment icon, and a drawing of its own.
+        let structure = try PDFStructure(once)
+        let list = try structure.resolve(try structure.object(structure.pageNumbers()[0])["Annots"]!).array ?? []
+        let written = try XCTUnwrap(list.compactMap { try? structure.resolve($0) }.first { $0["Contents"] != nil && $0["Name"]?.name == "Comment" })
+        XCTAssertNil(written["QuadPoints"])
+        XCTAssertNotNil(written["AP"]?["N"]?.reference)
+    }
+
+    func testDrawingOfANoteFillsItsSquare() {
+        let drawing = MarkupAppearance.drawing(kind: .note, quads: [MarkupQuad(noteSquare)], red: 1, green: 0.92, blue: 0.23)
+        XCTAssertEqual(drawing.bounds, noteSquare)
+        XCTAssertFalse(drawing.multiplies)
+        XCTAssertTrue(drawing.content.contains("1 0.92 0.23 rg"), drawing.content)
+        XCTAssertTrue(drawing.content.contains(" h B"), drawing.content)
+    }
+
+    func testANoteCanBeRecolouredRewrittenAndRemovedInLaterSaves() throws {
+        let once = [UInt8](try PDFAppendWriter.appending([MarkupAddition(pageIndex: 0, kind: .note, lineRects: [noteSquare],
+                                                                         red: 1, green: 0.92, blue: 0.23, note: "第一版")], to: Data(MiniPDF().classic())))
+        let key = ExistingMarkup(kind: .note, rect: noteSquare)
+        assertRefused([.remove(page: 0, original: ExistingMarkup(kind: .highlight, rect: noteSquare))], on: once, because: "is not in the file")
+        let twice = try apply([.modify(page: 0, original: key, colour: MarkupColour(red: 0.45, green: 0.7, blue: 1), note: .set("第二版"))], to: once)
+        let changed = try XCTUnwrap(annotations(twice).first { $0.type == "Text" && $0.contents == "第二版" })
+        XCTAssertEqual(changed.bounds, noteSquare, "a changed note stays where it was")
+        XCTAssertEqual(changed.color.blueComponent, 1, accuracy: 0.01)
+        let thrice = try apply([.remove(page: 0, original: key)], to: twice)
+        XCTAssertFalse(annotations(thrice).contains { $0.type == "Text" && $0.contents == "第二版" })
+        XCTAssertTrue(annotations(thrice).contains { $0.type == "Text" && $0.contents == "old note" }, "only that note goes")
+    }
+
+    func testANoteCanBeMovedAndOnlyANote() throws {
+        let once = [UInt8](try PDFAppendWriter.appending([MarkupAddition(pageIndex: 0, kind: .note, lineRects: [noteSquare],
+                                                                         red: 0.45, green: 0.7, blue: 1, note: "挪我")], to: Data(MiniPDF().classic())))
+        let key = ExistingMarkup(kind: .note, rect: noteSquare)
+        let target = noteSquare.offsetBy(dx: -100, dy: 50)
+        let moved = try apply([.modify(page: 0, original: key, colour: nil, note: .unchanged, moveTo: target)], to: once)
+        XCTAssertEqual(Array(moved.prefix(once.count)), once)
+        let note = try XCTUnwrap(annotations(moved).first { $0.type == "Text" && $0.contents == "挪我" })
+        XCTAssertEqual(note.bounds, target, "in its new place")
+        XCTAssertEqual(note.color.blueComponent, 1, accuracy: 0.01, "its colour kept")
+        let structure = try PDFStructure(moved)
+        let list = try structure.resolve(try structure.object(structure.pageNumbers()[0])["Annots"]!).array ?? []
+        let written = try XCTUnwrap(list.compactMap { try? structure.resolve($0) }.first { $0["Name"]?.name == "Comment" })
+        let drawn = try XCTUnwrap(PDFStructure(once).object(XCTUnwrap(written["AP"]?["N"]?.reference?.number)), "its drawing is the one it had")
+        XCTAssertNotNil(drawn["BBox"])
+        XCTAssertEqual(annotations(moved).filter { $0.type == "Text" }.count, 2, "moved, not copied")
+        // Found in its new place afterwards; a mark on text is not moved.
+        let back = try apply([.modify(page: 0, original: ExistingMarkup(kind: .note, rect: target), colour: nil, note: .unchanged, moveTo: noteSquare)], to: moved)
+        XCTAssertEqual(annotations(back).first { $0.contents == "挪我" }?.bounds, noteSquare)
+        let marked = try add(to: MiniPDF().classic())
+        assertRefused([.modify(page: 0, original: ExistingMarkup(kind: .highlight, rect: line), colour: nil, note: .unchanged, moveTo: noteSquare)],
+                      on: marked, because: "only a note can be moved")
+    }
+
+    func testANoteFromAnotherProgramCanBeChanged() throws {
+        // The test file's own note, made elsewhere as a 20-point square with no drawing of its own.
+        // The system engine reads it as 24 points hanging from the same top-left corner, and the app
+        // asks for it by that.
+        let read = try XCTUnwrap(annotations(MiniPDF().classic()).first { $0.type == "Text" }).bounds
+        XCTAssertEqual(read.minX, 72, accuracy: 0.01)
+        XCTAssertEqual(read.maxY, 620, accuracy: 0.01)
+        let key = ExistingMarkup(kind: .note, rect: read)
+        let changed = try apply([.modify(page: 0, original: key, colour: MarkupColour(red: 1, green: 0.45, blue: 0.45), note: .unchanged)], to: MiniPDF().classic())
+        let note = try XCTUnwrap(annotations(changed).first { $0.type == "Text" && $0.contents == "old note" }, "its words kept")
+        XCTAssertEqual(note.color.greenComponent, 0.45, accuracy: 0.01)
+    }
+
     func testNumbersAreWrittenCompactly() {
         XCTAssertEqual(MarkupAppearance.number(12), "12")
         XCTAssertEqual(MarkupAppearance.number(0.5), "0.5")

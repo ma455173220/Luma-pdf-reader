@@ -78,8 +78,8 @@ final class PageEditor {
             case .add(var addition):
                 addition.pageIndex = filePage
                 moved.append(.add(addition))
-            case .modify(_, let original, let colour, let note):
-                moved.append(.modify(page: filePage, original: original, colour: colour, note: note))
+            case .modify(_, let original, let colour, let note, let moveTo):
+                moved.append(.modify(page: filePage, original: original, colour: colour, note: note, moveTo: moveTo))
             case .remove(_, let original):
                 moved.append(.remove(page: filePage, original: original))
             }

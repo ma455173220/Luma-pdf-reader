@@ -29,7 +29,11 @@ final class PageRendererTests: XCTestCase {
         return maxX < 0 ? .null : CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
+    /// The test file's sticky note is left out: 知白 never paints the engine's icon for one, while the
+    /// engine's thumbnail does (see testStickyNotesAreNotPainted).
     private func assertMatchesSystemThumbnail(_ file: MiniPDF, file source: StaticString = #filePath, line: UInt = #line) throws {
+        var file = file
+        file.annotations = .none
         let document = try XCTUnwrap(PDFDocument(data: Data(file.classic())))
         let page = try XCTUnwrap(document.page(at: 0))
         let size = PageRenderer.displaySize(of: page)
@@ -55,6 +59,33 @@ final class PageRendererTests: XCTestCase {
         for (ourEdge, referenceEdge) in [(a.minX, b.minX), (a.minY, b.minY), (a.maxX, b.maxX), (a.maxY, b.maxY)] {
             XCTAssertEqual(ourEdge, referenceEdge, accuracy: 3, "text is not where the system engine puts it", file: source, line: line)
         }
+    }
+
+    /// The engine's own large sticky-note icon is never painted: a page with a note paints exactly
+    /// as the same page without it, and the note is left out of printing too.
+    func testStickyNotesAreNotPainted() throws {
+        // The document is handed back too: a page does not keep its document alive.
+        func painted(_ file: MiniPDF) throws -> (pixels: [UInt8], page: PDFPage, document: PDFDocument) {
+            let document = try XCTUnwrap(PDFDocument(data: Data(file.classic())))
+            let page = try XCTUnwrap(document.page(at: 0))
+            let size = PageRenderer.displaySize(of: page)
+            let pixels = bitmap(width: Int(size.width), height: Int(size.height)) { context in
+                context.translateBy(x: 0, y: size.height)
+                context.scaleBy(x: 1, y: -1)
+                PageRenderer.draw(page, in: CGRect(origin: .zero, size: size), context: context)
+            }
+            return (pixels, page, document)
+        }
+        var bare = MiniPDF()
+        bare.annotations = .none
+        let withNote = try painted(MiniPDF())
+        XCTAssertTrue(withNote.page.annotations.contains { $0.type == "Text" }, "the test file has a sticky note")
+        XCTAssertEqual(withNote.pixels, try painted(bare).pixels)
+        let note = try XCTUnwrap(withNote.page.annotations.first { $0.type == "Text" })
+        XCTAssertTrue(StickyNotes.isDrawnByLuma(note))
+        XCTAssertTrue(note.shouldPrint, "painting leaves printing alone")
+        StickyNotes.keepOffPaper(withNote.document)
+        XCTAssertFalse(note.shouldPrint)
     }
 
     func testUprightPage() throws {
@@ -88,6 +119,7 @@ final class PageRendererTests: XCTestCase {
         for rotation in [0, 90] {
             var file = MiniPDF()
             file.rotation = rotation
+            file.annotations = .none
             let document = try XCTUnwrap(PDFDocument(data: Data(file.classic())))
             let page = try XCTUnwrap(document.page(at: 0))
             let size = PageRenderer.displaySize(of: page)

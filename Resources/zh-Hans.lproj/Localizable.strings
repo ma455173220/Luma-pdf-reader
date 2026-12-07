@@ -197,3 +197,9 @@
 "“%@” can’t be printed" = "「%@」不能打印";
 "The document’s author has set it not to allow printing." = "这份文档的作者设定了不允许打印。";
 "The system could not prepare it for printing." = "系统没能把它准备好打印。";
+"A note added on page %2$ld of “%1$@” can’t be saved into the original" = "「%1$@」第 %2$ld 页上一个新加的便签存不进原件";
+"A note changed on page %2$ld of “%1$@” can’t be saved into the original" = "「%1$@」第 %2$ld 页上一个改过的便签存不进原件";
+"A note deleted on page %2$ld of “%1$@” can’t be saved into the original" = "「%1$@」第 %2$ld 页上一个删掉的便签存不进原件";
+"Add Note" = "添加便签";
+"Add a note: then click on the page where it goes" = "添加便签：再在页面上点一下放下";
+"Move Note" = "移动便签";

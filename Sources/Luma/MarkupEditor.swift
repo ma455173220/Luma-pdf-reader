@@ -73,6 +73,22 @@ final class MarkupEditor {
         MarkupAddition.Kind(rawValue: annotation.type ?? "") != nil
     }
 
+    /// A note placed on the page by itself (a sticky note), not a mark on text.
+    static func isStickyNote(_ annotation: PDFAnnotation) -> Bool {
+        annotation.type == MarkupAddition.Kind.note.rawValue
+    }
+
+    /// A highlight, underline or strikethrough with a note, which shows a note sign beside it. A
+    /// sticky note is its own sign.
+    static func hasNoteSign(_ annotation: PDFAnnotation) -> Bool {
+        isMark(annotation) && !isStickyNote(annotation) && !(annotation.contents ?? "").isEmpty
+    }
+
+    /// The side of a new sticky note's square, in page points. The system engine reads every sticky
+    /// note as a 24-point square hanging from its top-left corner, whatever the file says; a note
+    /// written that size reads back exactly as written.
+    static let stickyNoteSize: CGFloat = 24
+
     // MARK: Snapshots for undo
 
     private struct Tracking {
@@ -185,6 +201,49 @@ final class MarkupEditor {
         return made.map(\.1) + restyled.map(\.annotation)
     }
 
+    /// A place for a sticky note at or near `square`, kept whole on the page. Notes are found in the
+    /// file by their top-left corner, so two sharing one could never be told apart: the note is moved
+    /// a little aside, in whichever direction the page's edges leave room for.
+    static func freeSquare(near square: CGRect, on page: PDFPage, besides note: PDFAnnotation? = nil) -> CGRect {
+        let box = page.bounds(for: .cropBox)
+        func kept(_ rect: CGRect) -> CGRect {
+            CGRect(x: min(max(rect.minX, box.minX), box.maxX - rect.width), y: min(max(rect.minY, box.minY), box.maxY - rect.height),
+                   width: rect.width, height: rect.height)
+        }
+        func taken(_ rect: CGRect) -> Bool {
+            page.annotations.contains { $0 !== note && isStickyNote($0) && abs($0.bounds.minX - rect.minX) < 1 && abs($0.bounds.maxY - rect.maxY) < 1 }
+        }
+        let start = kept(square)
+        guard taken(start) else { return start }
+        for step in 1...20 {
+            for (dx, dy) in [(6, -6), (-6, 6), (-6, -6), (6, 6)] as [(CGFloat, CGFloat)] {
+                let rect = kept(start.offsetBy(dx: dx * CGFloat(step), dy: dy * CGFloat(step)))
+                if !taken(rect) { return rect }
+            }
+        }
+        return start
+    }
+
+    /// Places a sticky note with this text in a square centred on a point of the page, kept on the
+    /// page and clear of the other notes' corners. Nothing is placed without text.
+    @discardableResult
+    func addNote(_ note: String, at point: CGPoint, on page: PDFPage, colour: MarkColour) -> PDFAnnotation? {
+        guard let text = MarkupEditor.normalNote(note), inDocument(page) else { return nil }
+        let size = MarkupEditor.stickyNoteSize
+        let square = MarkupEditor.freeSquare(near: CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size), on: page)
+        let before = tracking
+        let annotation = PDFAnnotation(bounds: square, forType: .text, withProperties: nil)
+        annotation.iconType = .comment  // as saving writes it (/Name /Comment)
+        annotation.color = colour.color
+        annotation.shouldPrint = true  // as saving writes it (/F 4)
+        annotation.contents = text
+        page.addAnnotation(annotation)
+        added[ObjectIdentifier(annotation)] = (page, annotation)
+        registerUndo(L("Add Note"), before: before, undo: { page.removeAnnotation(annotation) }, redo: { page.addAnnotation(annotation) })
+        onChange?()
+        return annotation
+    }
+
     private static func sameRect(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) <= 0.5 && abs(a.minY - b.minY) <= 0.5 && abs(a.maxX - b.maxX) <= 0.5 && abs(a.maxY - b.maxY) <= 0.5
     }
@@ -244,6 +303,24 @@ final class MarkupEditor {
         onChange?()
     }
 
+    /// Moves a sticky note to a new square on its page (or just aside of it, if another note's corner
+    /// is there), as one step that can be undone. `from` is where it was before the drag that already
+    /// showed it moving.
+    func move(_ note: PDFAnnotation, from: CGRect, to place: CGRect) {
+        guard MarkupEditor.isStickyNote(note), let page = note.page else { return }
+        let square = MarkupEditor.freeSquare(near: place, on: page, besides: note)
+        guard from != square else {
+            note.bounds = from
+            return
+        }
+        let before = tracking
+        note.bounds = from
+        rememberOriginal(note)
+        note.bounds = square
+        registerUndo(L("Move Note"), before: before, undo: { note.bounds = from }, redo: { note.bounds = square })
+        onChange?()
+    }
+
     func delete(_ annotation: PDFAnnotation) {
         guard let page = annotation.page else { return }
         let before = tracking
@@ -276,6 +353,7 @@ final class MarkupEditor {
         case .highlight: return L("Highlight")
         case .underline: return L("Underline")
         case .strikeOut: return L("Strikethrough")
+        case .note: return L("Add Note")
         }
     }
 
@@ -322,8 +400,9 @@ final class MarkupEditor {
             let now = MarkupEditor.look(of: entry.annotation)
             let colour = now.colour == entry.before.colour ? nil : MarkupColour(red: now.colour[0], green: now.colour[1], blue: now.colour[2])
             let note: NoteChange = now.note == entry.before.note ? .unchanged : .set(now.note)
-            if colour != nil || note != .unchanged {
-                changes.append((.modify(page: page, original: entry.key, colour: colour, note: note), id))
+            let moveTo = now.square == entry.before.square ? nil : entry.annotation.bounds
+            if colour != nil || note != .unchanged || moveTo != nil {
+                changes.append((.modify(page: page, original: entry.key, colour: colour, note: note, moveTo: moveTo), id))
             }
         }
         return changes
@@ -347,7 +426,7 @@ final class MarkupEditor {
         let before = tracking
         var unplaced: [MarkupChange] = []
         var placed: [(page: PDFPage, annotation: PDFAnnotation)] = []
-        var restyled: [(annotation: PDFAnnotation, colour: NSColor, note: String?)] = []
+        var restyled: [(annotation: PDFAnnotation, colour: NSColor, note: String?, bounds: CGRect)] = []
         var taken: [(page: PDFPage, annotation: PDFAnnotation)] = []
         // Changes to marks in the file go first, while the pages hold only those: a new mark put back
         // first could be taken for the one a change was made to. The check runs in the same order.
@@ -361,17 +440,18 @@ final class MarkupEditor {
                     continue
                 }
                 if !onlyCheck, let annotation = place(addition, on: page) { placed.append((page, annotation)) }
-            case .modify(let pageIndex, let original, let colour, let note):
+            case .modify(let pageIndex, let original, let colour, let note, let moveTo):
                 guard let annotation = existing(original, onPage: pageIndex), sameText(under: original, onPage: pageIndex, as: earlier(pageIndex)) else {
                     unplaced.append(change)
                     continue
                 }
                 if !onlyCheck {
                     // Only what the reader changed goes back: a note another program changed meanwhile stays.
-                    restyled.append((annotation, annotation.color, annotation.contents))
+                    restyled.append((annotation, annotation.color, annotation.contents, annotation.bounds))
                     rememberOriginal(annotation)
                     if let colour { annotation.color = NSColor(srgbRed: colour.red, green: colour.green, blue: colour.blue, alpha: 1) }
                     if case .set(let text) = note { annotation.contents = (text ?? "").isEmpty ? nil : text }
+                    if let moveTo { annotation.bounds = moveTo }
                 }
             case .remove(let pageIndex, let original):
                 guard let annotation = existing(original, onPage: pageIndex), let page = annotation.page,
@@ -388,16 +468,16 @@ final class MarkupEditor {
             }
         }
         if !onlyCheck && !(placed.isEmpty && restyled.isEmpty && taken.isEmpty) {
-            let after = restyled.map { (annotation: $0.annotation, colour: $0.annotation.color, note: $0.annotation.contents) }
+            let after = restyled.map { (annotation: $0.annotation, colour: $0.annotation.color, note: $0.annotation.contents, bounds: $0.annotation.bounds) }
             registerUndo(L("Restore Annotation"), before: before,
                          undo: {
                              for (page, annotation) in placed { page.removeAnnotation(annotation) }
-                             for item in restyled { item.annotation.color = item.colour; item.annotation.contents = item.note }
+                             for item in restyled { item.annotation.color = item.colour; item.annotation.contents = item.note; item.annotation.bounds = item.bounds }
                              for (page, annotation) in taken { page.addAnnotation(annotation) }
                          },
                          redo: {
                              for (page, annotation) in placed { page.addAnnotation(annotation) }
-                             for item in after { item.annotation.color = item.colour; item.annotation.contents = item.note }
+                             for item in after { item.annotation.color = item.colour; item.annotation.contents = item.note; item.annotation.bounds = item.bounds }
                              for (page, annotation) in taken { page.removeAnnotation(annotation) }
                          })
             onChange?()
@@ -441,7 +521,11 @@ final class MarkupEditor {
         guard let first = points.first else { return nil }
         let bounds = points.dropFirst().reduce(CGRect(origin: first, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }
         let annotation = PDFAnnotation(bounds: bounds, forType: PDFAnnotationSubtype(rawValue: addition.kind.rawValue), withProperties: nil)
-        annotation.quadrilateralPoints = points.map { NSValue(point: NSPoint(x: $0.x - bounds.minX, y: $0.y - bounds.minY)) }
+        if addition.kind == .note {
+            annotation.iconType = .comment
+        } else {
+            annotation.quadrilateralPoints = points.map { NSValue(point: NSPoint(x: $0.x - bounds.minX, y: $0.y - bounds.minY)) }
+        }
         annotation.color = NSColor(srgbRed: addition.red, green: addition.green, blue: addition.blue, alpha: 1)
         annotation.shouldPrint = true  // as saving writes it (/F 4)
         if let note = addition.note, !note.isEmpty { annotation.contents = note }
@@ -455,10 +539,19 @@ final class MarkupEditor {
         var colour: [Double]
         var note: String?
         var onPage: Bool
+        /// Where a sticky note is, which the reader can change by dragging it; nil for marks on text.
+        var square: CGRect?
     }
 
     fileprivate static func look(of annotation: PDFAnnotation) -> Look {
-        Look(colour: look(of: annotation.color), note: normalNote(annotation.contents), onPage: annotation.page != nil)
+        Look(colour: look(of: annotation.color), note: normalNote(annotation.contents), onPage: annotation.page != nil,
+             square: isStickyNote(annotation) ? rounded(annotation.bounds) : nil)
+    }
+
+    /// A rectangle to the hundredth of a point, so that the same place read twice compares equal.
+    private static func rounded(_ rect: CGRect) -> CGRect {
+        func r(_ v: CGFloat) -> CGFloat { (v * 100).rounded() / 100 }
+        return CGRect(x: r(rect.minX), y: r(rect.minY), width: r(rect.width), height: r(rect.height))
     }
 
     /// A note as marks keep and compare it: without spaces or line ends around it, none when empty.
@@ -511,6 +604,7 @@ final class MarkupEditor {
                 annotation.color = NSColor(srgbRed: colour[0], green: colour[1], blue: colour[2], alpha: 1)
             }
             if MarkupEditor.normalNote(annotation.contents) != entry.before.note { annotation.contents = entry.before.note }
+            if let square = entry.before.square, MarkupEditor.rounded(annotation.bounds) != square { annotation.bounds = square }
             originals[id] = nil
             removed.remove(id)
         }
@@ -531,8 +625,11 @@ final class MarkupEditor {
             let quads = MarkupEditor.pageQuads(of: annotation)
             if let written = rects[id], written.width > 0, written.height > 0 {
                 annotation.bounds = written
-                annotation.quadrilateralPoints = quads.flatMap { q in
-                    [q.topLeft, q.topRight, q.bottomLeft, q.bottomRight].map { NSValue(point: NSPoint(x: $0.x - written.minX, y: $0.y - written.minY)) }
+                // A sticky note covers no lines: its square is all there is.
+                if !MarkupEditor.isStickyNote(annotation) {
+                    annotation.quadrilateralPoints = quads.flatMap { q in
+                        [q.topLeft, q.topRight, q.bottomLeft, q.bottomRight].map { NSValue(point: NSPoint(x: $0.x - written.minX, y: $0.y - written.minY)) }
+                    }
                 }
             }
             added[id] = nil

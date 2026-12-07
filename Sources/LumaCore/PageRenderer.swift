@@ -13,6 +13,8 @@ public enum PageRenderer {
     public static func draw(_ page: PDFPage, in frame: CGRect, context: CGContext) {
         let size = displaySize(of: page)
         guard size.width > 0, size.height > 0, frame.width > 0, frame.height > 0 else { return }
+        // The engine's own large sticky-note icon is never painted (see StickyNotes).
+        StickyNotes.takeOver(page)
         context.saveGState()
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(frame)

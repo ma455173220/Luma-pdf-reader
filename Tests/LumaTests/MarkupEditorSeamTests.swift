@@ -60,6 +60,69 @@ final class MarkupEditorSeamTests: XCTestCase {
 
     // MARK: Notes
 
+    func testAStickyNoteIsSavedChangedAndRemovedAcrossSaves() throws {
+        let original = file()
+        let session = try open(original)
+        let page = try XCTUnwrap(session.document.page(at: 0))
+        XCTAssertNil(session.markup.addNote("   ", at: CGPoint(x: 400, y: 600), on: page, colour: .yellow), "nothing placed without words")
+        let note = try XCTUnwrap(session.markup.addNote("页边便签", at: CGPoint(x: 400, y: 600), on: page, colour: .yellow))
+        XCTAssertEqual(note.bounds, CGRect(x: 388, y: 588, width: 24, height: 24), "a square centred on the click")
+        XCTAssertFalse(MarkupEditor.hasNoteSign(note), "a sticky note is its own sign")
+        let once = try save(session, into: original)
+        XCTAssertTrue((PDFDocument(data: once)?.page(at: 0)?.annotations ?? []).contains { $0.type == "Text" && $0.contents == "页边便签" })
+
+        // Reopened from the saved file, it is changed, then removed.
+        let reopened = try open(once)
+        let saved = try XCTUnwrap(marks(reopened).first { MarkupEditor.isStickyNote($0) })
+        reopened.markup.setColour(.blue, of: saved)
+        reopened.markup.setNote("改过的便签", of: saved)
+        let twice = try save(reopened, into: once)
+        XCTAssertTrue((PDFDocument(data: twice)?.page(at: 0)?.annotations ?? []).contains { $0.type == "Text" && $0.contents == "改过的便签" })
+        reopened.markup.delete(saved)
+        let thrice = try save(reopened, into: twice)
+        XCTAssertFalse((PDFDocument(data: thrice)?.page(at: 0)?.annotations ?? []).contains { $0.type == "Text" })
+    }
+
+    func testAStickyNoteDraggedElsewhereIsSavedThereAndUndoBringsItBack() throws {
+        let original = file()
+        let session = try open(original)
+        let page = try XCTUnwrap(session.document.page(at: 0))
+        let note = try XCTUnwrap(session.markup.addNote("挪", at: CGPoint(x: 400, y: 600), on: page, colour: .yellow))
+        let once = try save(session, into: original)
+        let from = note.bounds, to = from.offsetBy(dx: -200, dy: -300)
+        note.bounds = to  // as the drag shows it
+        session.markup.move(note, from: from, to: to)
+        XCTAssertTrue(session.markup.hasUnsavedChanges)
+        session.markup.undoManager.undo()
+        XCTAssertEqual(note.bounds, from)
+        XCTAssertFalse(session.markup.hasUnsavedChanges, "back where the file has it")
+        session.markup.undoManager.redo()
+        let twice = try save(session, into: once)
+        let saved = (PDFDocument(data: twice)?.page(at: 0)?.annotations ?? []).filter { $0.type == "Text" && $0.contents == "挪" }
+        XCTAssertEqual(saved.map(\.bounds), [to])
+    }
+
+    func testASecondStickyNoteInTheSamePlaceIsMovedAside() throws {
+        let session = try open(file())
+        let page = try XCTUnwrap(session.document.page(at: 0))
+        let first = try XCTUnwrap(session.markup.addNote("一", at: CGPoint(x: 400, y: 600), on: page, colour: .yellow))
+        let second = try XCTUnwrap(session.markup.addNote("二", at: CGPoint(x: 400, y: 600), on: page, colour: .yellow))
+        XCTAssertNotEqual(first.bounds, second.bounds, "the file could not tell two notes in one place apart")
+        // At the page's edge, kept whole on the page.
+        let edge = try XCTUnwrap(session.markup.addNote("边", at: CGPoint(x: 611, y: 791), on: page, colour: .yellow))
+        XCTAssertEqual(edge.bounds.maxX, 612)
+        XCTAssertEqual(edge.bounds.maxY, 792)
+        // A second in the same corner, where the usual way aside runs off the page, goes the other way.
+        let corner = try XCTUnwrap(session.markup.addNote("角", at: CGPoint(x: 611, y: 791), on: page, colour: .yellow))
+        XCTAssertNotEqual(corner.bounds.origin, edge.bounds.origin)
+        XCTAssertTrue(page.bounds(for: .cropBox).contains(corner.bounds))
+        // Dragged onto another note's corner, a note stops just aside of it.
+        let from = second.bounds
+        second.bounds = first.bounds
+        session.markup.move(second, from: from, to: first.bounds)
+        XCTAssertNotEqual(second.bounds.origin, first.bounds.origin)
+    }
+
     func testAStrikethroughGroupedWithACaretIsLeftAsItIs() throws {
         // Acrobat's "replace text": a caret, and a strikethrough replying to it as a group.
         let caret = "<< /Type /Annot /Subtype /Caret /Rect [100 690 110 700] /Contents (new) >>"
@@ -80,7 +143,7 @@ final class MarkupEditorSeamTests: XCTestCase {
         // The markup panel hands back the note it showed whenever a colour is chosen.
         session.markup.setColour(.red, of: mark)
         session.markup.setNote(mark.contents ?? "", of: mark)
-        guard case .modify(_, _, let colour, let note)? = session.markup.changesForSaving().first else { return XCTFail("no change") }
+        guard case .modify(_, _, let colour, let note, _)? = session.markup.changesForSaving().first else { return XCTFail("no change") }
         XCTAssertNotNil(colour)
         XCTAssertEqual(note, .unchanged)
         let saved = try save(session, into: original)

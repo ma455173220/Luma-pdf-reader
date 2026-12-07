@@ -9,6 +9,7 @@ private extension NSToolbarItem.Identifier {
     static let sidebar = NSToolbarItem.Identifier("luma.sidebar")
     static let search = NSToolbarItem.Identifier("luma.search")
     static let magnifier = NSToolbarItem.Identifier("luma.magnifier")
+    static let addNote = NSToolbarItem.Identifier("luma.addNote")
     static let pageIndicator = NSToolbarItem.Identifier("luma.pageIndicator")
     static let rotate = NSToolbarItem.Identifier("luma.rotate")
 }
@@ -78,6 +79,11 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
     private var links: LinkInteractionController?
     private var magnifier: MagnifierController?
     private weak var magnifierItem: NSToolbarItem?
+    private weak var noteItem: NSToolbarItem?
+    /// After the Add Note button: the next click on a page places a sticky note there.
+    private(set) var isPlacingNote = false
+    /// The press that placed a note: its release follows no link under it.
+    private var pressPlacedNote = false
     private let sidebar = SidebarView()
     private var sidebarWidth: NSLayoutConstraint?
     private(set) var isSidebarShown = false
@@ -92,6 +98,9 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
     private var isSelecting = false
     /// A highlight or underline the button went down on; a click on it opens the markup panel.
     private var pressedMark: PDFAnnotation?
+    /// A sticky note pressed on, which a drag moves about its page: where it was, where the press was,
+    /// and whether it has started moving.
+    private var noteDrag: (note: PDFAnnotation, page: PDFPage, index: Int, from: CGRect, start: NSPoint, startOnPage: CGPoint, moving: Bool)?
     private var markupPanel: FloatingPanelView?
     /// Going through the unsaved documents before closing the window or quitting.
     private var isClosingAll = false
@@ -265,15 +274,23 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         // While the magnifier is on, the pointer belongs to it: no previews, and clicks follow no links.
         canvas.onPointer = { [weak self] point in
             guard let self else { return }
+            if self.isPlacingNote {
+                // Over a page the pointer says a click places a note there.
+                (point.flatMap { self.pageHit($0) } != nil ? PageCanvasView.noteCursor : NSCursor.arrow).set()
+                return
+            }
             if self.isMagnifying {
                 // Over the pinned preview the lens goes, and the preview sets the pointer.
                 let underPinned = point.map { self.links?.isUnderPinned($0) == true } ?? false
                 self.magnifier?.pointerMoved(to: underPinned ? nil : point)
             } else {
-                self.links?.pointerMoved(to: point)
+                // Over a sticky note the note is what is pointed at, not a link under it.
+                let overNote = point.map { self.canvas.stickyNote(at: $0) != nil } ?? false
+                self.links?.pointerMoved(to: overNote ? nil : point)
             }
             // A note sign can be clicked, and the pointer says so; not under a preview, which sets it there.
-            if !self.isMagnifying, let point, self.links?.isUnderPreview(point) != true, self.canvas.markWithNoteSign(at: point) != nil {
+            if !self.isMagnifying, let point, self.links?.isUnderPreview(point) != true,
+               self.canvas.markWithNoteSign(at: point) != nil || self.canvas.stickyNote(at: point) != nil {
                 NSCursor.pointingHand.set()
             }
         }
@@ -294,12 +311,21 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         // Escape first puts away the markup panel and the selection, then the magnifier.
         canvas.onEscape = { [weak self] in
             guard let self else { return false }
+            if self.isPlacingNote {
+                self.setPlacingNote(false)
+                return true
+            }
             guard self.markupPanel != nil || self.canvas.selection != nil else { return leaveMagnifier() }
             self.closeMarkupPanel(keepingNote: true)
             self.canvas.selection = nil
             return true
         }
-        canvas.onSecondaryClick = leaveMagnifier
+        // A right click also puts away the Add Note pointer.
+        canvas.onSecondaryClick = { [weak self] in
+            guard let self, self.isPlacingNote else { return leaveMagnifier() }
+            self.setPlacingNote(false)
+            return true
+        }
 
         let clip = scrollView.contentView
         clip.postsBoundsChangedNotifications = true
@@ -335,7 +361,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.sidebar, .zoomOut, .zoomIn, .fitWidth, .magnifier, .rotate, .flexibleSpace, .pageIndicator, .search]
+        [.sidebar, .zoomOut, .zoomIn, .fitWidth, .magnifier, .addNote, .rotate, .flexibleSpace, .pageIndicator, .search]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -361,6 +387,11 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         case .magnifier:
             let item = button(L("Magnifier"), "magnifyingglass.circle", #selector(toggleMagnifier(_:)))
             magnifierItem = item
+            return item
+        case .addNote:
+            let item = button(L("Add Note"), "note.text.badge.plus", #selector(toggleAddNote(_:)))
+            item.toolTip = L("Add a note: then click on the page where it goes")
+            noteItem = item
             return item
         case .sidebar: return button(L("Sidebar"), "sidebar.left", #selector(toggleSidebar(_:)))
         case .rotate: return button(L("Rotate this page right"), "rotate.right", #selector(rotatePageRight(_:)))
@@ -774,6 +805,12 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         press = nil
         isSelecting = false
         pressedMark = nil
+        // A note left mid-drag (its release never came) goes back where it was, in its own document.
+        if let drag = noteDrag {
+            noteDrag = nil
+            drag.note.bounds = drag.from
+            if drag.moving { canvas.endDragging(iconAt: .zero) }
+        }
         canvas.selection = nil
         window.isDocumentEdited = sessions.contains { $0.hasUnsavedChanges }
         tabStrip.titles = sessions.map(\.tabTitle)
@@ -788,6 +825,8 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         window.representedURL = current?.url
         links?.session = current
         if current == nil { setMagnifying(false) }
+        // Placing a note belongs to the document the button was pressed in.
+        setPlacingNote(false)
         if isFreshening, let current { sidebar.sameFileReadAfresh(current) } else { sidebar.show(current, currentPage: 0) }
         // A search belongs to one document. In another tab the same words are looked for afresh.
         searchStartNoted = false
@@ -928,12 +967,34 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         closeMarkupPanel(keepingNote: true)
         links?.dismiss()
         isSelecting = false
+        // A drag whose release never came (a question popped up meanwhile) ends here, where it got to.
+        finishNoteDrag()
         pressedMark = nil
+        pressPlacedNote = false
+        if isPlacingNote {
+            // The click places the note: no text is selected and no link followed. Off the pages it waits.
+            press = nil
+            canvas.selection = nil
+            if let hit = pageHit(point) {
+                pressPlacedNote = true
+                placeNote(at: hit.pagePoint, on: hit.page, canvasPoint: point)
+            }
+            return true
+        }
         guard let hit = pageHit(point) else {
             press = nil
             canvas.selection = nil
             // A note sign can stick out past the page edge.
-            pressedMark = canvas.markWithNoteSign(at: point)
+            pressedMark = canvas.markWithNoteSign(at: point) ?? canvas.stickyNote(at: point)
+            if let note = pressedMark { mayDrag(note, from: point) }
+            return true
+        }
+        // A sticky note's icon is pressed to open it, or to drag it elsewhere; never to select text.
+        if let note = canvas.stickyNote(at: point) {
+            press = nil
+            canvas.selection = nil
+            pressedMark = note
+            mayDrag(note, from: point)
             return true
         }
         press = (point, hit.index, hit.pagePoint)
@@ -944,13 +1005,74 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
             return true
         }
         canvas.selection = nil
-        if let annotation = canvas.markWithNoteSign(at: point) ?? hit.page.annotation(at: hit.pagePoint), MarkupEditor.isMark(annotation) {
+        // A sticky note opens from its icon only, not from the larger square the file gives it.
+        var underneath = hit.page.annotation(at: hit.pagePoint)
+        if let found = underneath, MarkupEditor.isStickyNote(found) {
+            // The square a note has in the file can be larger than its icon and cover a mark.
+            underneath = hit.page.annotations.last { MarkupEditor.isMark($0) && !MarkupEditor.isStickyNote($0) && $0.bounds.contains(hit.pagePoint) }
+        }
+        if let annotation = canvas.markWithNoteSign(at: point) ?? underneath, MarkupEditor.isMark(annotation),
+           !MarkupEditor.isStickyNote(annotation) {
             pressedMark = annotation
         }
         return true
     }
 
+    /// Readies a pressed sticky note to be dragged, if it can be changed at all.
+    private func mayDrag(_ note: PDFAnnotation, from point: NSPoint) {
+        guard MarkupEditor.isStickyNote(note), let session = current, !session.isSaving, session.markupBlockedBy == nil,
+              !session.markup.isTiedToAnother(note), !session.markup.cannotBeToldApart(note), let page = note.page else { return }
+        let index = session.document.index(for: page)
+        guard index != NSNotFound, canvas.layout.frames.indices.contains(index) else { return }
+        let onPage = PageGeometry.pagePoint(forCanvasPoint: point, pageFrame: canvas.layout.frames[index], page: page)
+        noteDrag = (note, page, index, note.bounds, point, onPage, false)
+    }
+
+    /// Moves the dragged sticky note with the pointer, kept whole on its page. Only its icon moves on
+    /// the screen; the page is repainted once, when the drag ends.
+    private func dragNote(to point: NSPoint) {
+        guard var drag = noteDrag, canvas.layout.frames.indices.contains(drag.index) else { return }
+        if !drag.moving {
+            // A small wobble during a click is not a drag.
+            guard hypot(point.x - drag.start.x, point.y - drag.start.y) >= 3 else { return }
+            drag.moving = true
+            pressedMark = nil
+            canvas.beginDragging(drag.note, iconAt: canvas.stickyNoteIconRect(for: drag.note, pageFrame: canvas.layout.frames[drag.index], page: drag.page))
+        }
+        let frame = canvas.layout.frames[drag.index]
+        let onPage = PageGeometry.pagePoint(forCanvasPoint: point, pageFrame: frame, page: drag.page)
+        let box = drag.page.bounds(for: .cropBox)
+        var square = drag.from.offsetBy(dx: onPage.x - drag.startOnPage.x, dy: onPage.y - drag.startOnPage.y)
+        square.origin.x = min(max(square.minX, box.minX), box.maxX - square.width)
+        square.origin.y = min(max(square.minY, box.minY), box.maxY - square.height)
+        drag.note.bounds = square
+        canvas.moveDraggedIcon(to: canvas.stickyNoteIconRect(for: drag.note, pageFrame: frame, page: drag.page))
+        NSCursor.closedHand.set()
+        noteDrag = drag
+    }
+
+    /// Ends a drag of a sticky note: the note is left where it was let go of (or just aside), as a
+    /// change that can be undone.
+    private func finishNoteDrag() {
+        guard let drag = noteDrag else { return }
+        noteDrag = nil
+        pressedMark = nil
+        guard drag.moving else { return }
+        if current?.isSaving != false {
+            // A save began meanwhile: its bookkeeping must not see the note move under it.
+            drag.note.bounds = drag.from
+        } else {
+            current?.markup.move(drag.note, from: drag.from, to: drag.note.bounds)
+        }
+        if canvas.layout.frames.indices.contains(drag.index) {
+            canvas.endDragging(iconAt: canvas.stickyNoteIconRect(for: drag.note, pageFrame: canvas.layout.frames[drag.index], page: drag.page))
+        } else {
+            canvas.endDragging(iconAt: .zero)
+        }
+    }
+
     private func mouseDragged(to point: NSPoint) {
+        if !isMagnifying, noteDrag != nil { return dragNote(to: point) }
         guard !isMagnifying, let press, let session = current, let startPage = session.document.page(at: press.page) else { return }
         // A small wobble during a click is not a drag.
         if !isSelecting && hypot(point.x - press.point.x, point.y - press.point.y) < 3 { return }
@@ -968,6 +1090,15 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
     private func mouseUp(at point: NSPoint) {
         guard !isMagnifying else { return }
         defer { press = nil }
+        if pressPlacedNote {
+            pressPlacedNote = false
+            return
+        }
+        if noteDrag?.moving == true {
+            finishNoteDrag()
+            return
+        }
+        noteDrag = nil
         if isSelecting {
             isSelecting = false
             if let selection = canvas.selection, !(selection.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -977,8 +1108,9 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
             }
             return
         }
-        // A link inside a mark is still a link; the rest of the mark, and its note sign, open the markup panel.
-        if let mark = pressedMark, canvas.markWithNoteSign(at: point) === mark {
+        // A link inside a mark is still a link; the rest of the mark, and its note sign, open the markup
+        // panel. A sticky note is all sign: it opens even over a link.
+        if let mark = pressedMark, canvas.markWithNoteSign(at: point) === mark || (MarkupEditor.isStickyNote(mark) && canvas.stickyNote(at: point) === mark) {
             pressedMark = nil
             return showMarkupPanel(for: mark)
         }
@@ -1014,7 +1146,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
                                                     L("Saving could not tell them apart, so 知白 does not add another underline here. Try the other kind of annotation."))
                 case .strikeOut: (title, detail) = (L("This text already has two strikethroughs in exactly the same place"),
                                                     L("Saving could not tell them apart, so 知白 does not add another strikethrough here. Try the other kind of annotation."))
-                case .highlight: (title, detail) = (L("This text already has two highlights in exactly the same place"),
+                case .highlight, .note: (title, detail) = (L("This text already has two highlights in exactly the same place"),
                                                     L("Saving could not tell them apart, so 知白 does not add another highlight here. Try the other kind of annotation."))
                 }
                 return self.warn(title, detail)
@@ -1034,15 +1166,28 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
             : session.markup.isTiedToAnother(mark)
             ? MarkupPopoverView.Mode.blocked(L("This annotation goes together with another one (a reply, or a replacement made in another app), so 知白 neither changes nor deletes it."))
             : nil
-        let view = MarkupPopoverView(mode: blockedMode(session) ?? twin ?? .edit(colour: MarkColour.exact(mark.color), note: mark.contents ?? ""))
+        let editing: MarkupPopoverView.Mode = MarkupEditor.isStickyNote(mark)
+            ? .editNote(colour: MarkColour.exact(mark.color), note: mark.contents ?? "")
+            : .edit(colour: MarkColour.exact(mark.color), note: mark.contents ?? "")
+        let view = MarkupPopoverView(mode: blockedMode(session) ?? twin ?? editing)
+        // A sticky note is nothing but its words: emptied by the reader, it goes, rather than stay
+        // behind blank. One that had no words to begin with (made so elsewhere) is left to be recoloured.
+        let blank = { (text: String?) in (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let hadWords = !blank(mark.contents)
+        let emptied = { (note: String?) in MarkupEditor.isStickyNote(mark) && hadWords && note != nil && blank(note) }
         view.onColour = { [weak self, weak session, weak view] colour in
+            if emptied(view?.noteText) {
+                session?.markup.delete(mark)
+                self?.markDone()
+                return
+            }
             // Only a mark in one of the four colours has one ringed; choosing that one changes nothing.
             session?.markup.setColour(colour, of: mark)
             if let note = view?.noteText { session?.markup.setNote(note, of: mark) }
             self?.markDone()
         }
         view.onNote = { [weak self, weak session] note in
-            session?.markup.setNote(note, of: mark)
+            if emptied(note) { session?.markup.delete(mark) } else { session?.markup.setNote(note, of: mark) }
             self?.markDone()
         }
         view.onDelete = { [weak self, weak session] in
@@ -1050,6 +1195,47 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
             self?.markDone()
         }
         presentMarkupPanel(view, near: PageGeometry.canvasRect(forPageRect: mark.bounds, pageFrame: canvas.layout.frames[index], page: page))
+    }
+
+    /// Opens the panel for a new sticky note at a point of a page; 完成 (or leaving the panel with
+    /// something written) places it there. Nothing is placed without words.
+    private func placeNote(at pagePoint: CGPoint, on page: PDFPage, canvasPoint: NSPoint) {
+        setPlacingNote(false)
+        guard let session = current, !session.isSaving else { return }
+        let view = MarkupPopoverView(mode: blockedMode(session) ?? .newNote(colour: markColour))
+        view.onColour = { [weak self] colour in
+            self?.markColour = colour
+            self?.canvas.setPendingNoteColour(colour.color)
+        }
+        view.onMark = { [weak self, weak session] _, colour, note in
+            guard let self, let session else { return }
+            session.markup.addNote(note ?? "", at: pagePoint, on: page, colour: colour)
+            self.markDone()
+        }
+        // The note shows where it goes at once; it stays only if words are written for it.
+        let icon = canvas.iconRect(centredOn: canvasPoint)
+        presentMarkupPanel(view, near: icon)
+        if blockedMode(session) == nil { canvas.showPendingNote(iconAt: icon, colour: markColour.color) }
+    }
+
+    private func setPlacingNote(_ on: Bool) {
+        guard on != isPlacingNote else { return }
+        isPlacingNote = on
+        // No previews pop up while the pointer is looking for a place.
+        links?.isEnabled = !on && !isMagnifying
+        if on { links?.dismiss() }
+        noteItem?.image = NSImage(systemSymbolName: on ? "note.text" : "note.text.badge.plus", accessibilityDescription: L("Add Note"))
+        NSCursor.arrow.set()
+    }
+
+    @objc func toggleAddNote(_ sender: Any?) {
+        guard current != nil else { return }
+        if !isPlacingNote {
+            setMagnifying(false)
+            closeMarkupPanel(keepingNote: true)
+            canvas.selection = nil
+        }
+        setPlacingNote(!isPlacingNote)
     }
 
     private func markDone() {
@@ -1080,6 +1266,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
 
     /// Puts the markup panel away. A note typed into it is kept when `keepingNote`, as if 完成 had been pressed.
     private func closeMarkupPanel(keepingNote: Bool) {
+        canvas.hidePendingNote()
         guard let panel = markupPanel else { return }
         markupPanel = nil
         panel.removeFromSuperview()
@@ -1351,6 +1538,8 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         guard session.document.allowsPrinting else {
             return warn(L("“%@” can’t be printed", session.title), L("The document’s author has set it not to allow printing."))
         }
+        // Sticky notes do not print (see StickyNotes); the screen is left as it is.
+        StickyNotes.keepOffPaper(session.document)
         let info = NSPrintInfo.shared.copy() as! NSPrintInfo
         // In a walk-through (LUMA_PRINT_TO=<path>): printed to that PDF file, without the panel.
         let toFile = Benchmark.isRequested ? ProcessInfo.processInfo.environment["LUMA_PRINT_TO"].map { URL(fileURLWithPath: $0) } : nil
@@ -1557,7 +1746,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         let what: String
         switch change {
         case .add(let addition): (kind, what) = (addition.kind, "added")
-        case .modify(_, let original, _, _): (kind, what) = (original.kind, "changed")
+        case .modify(_, let original, _, _, _): (kind, what) = (original.kind, "changed")
         case .remove(_, let original): (kind, what) = (original.kind, "deleted")
         }
         let alert = NSAlert()
@@ -1566,12 +1755,15 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         switch (what, kind) {
         case ("added", .underline): format = L("An underline added on page %2$ld of “%1$@” can’t be saved into the original")
         case ("added", .strikeOut): format = L("A strikethrough added on page %2$ld of “%1$@” can’t be saved into the original")
+        case ("added", .note): format = L("A note added on page %2$ld of “%1$@” can’t be saved into the original")
         case ("added", _): format = L("A highlight added on page %2$ld of “%1$@” can’t be saved into the original")
         case ("changed", .underline): format = L("An underline changed on page %2$ld of “%1$@” can’t be saved into the original")
         case ("changed", .strikeOut): format = L("A strikethrough changed on page %2$ld of “%1$@” can’t be saved into the original")
+        case ("changed", .note): format = L("A note changed on page %2$ld of “%1$@” can’t be saved into the original")
         case ("changed", _): format = L("A highlight changed on page %2$ld of “%1$@” can’t be saved into the original")
         case (_, .underline): format = L("An underline deleted on page %2$ld of “%1$@” can’t be saved into the original")
         case (_, .strikeOut): format = L("A strikethrough deleted on page %2$ld of “%1$@” can’t be saved into the original")
+        case (_, .note): format = L("A note deleted on page %2$ld of “%1$@” can’t be saved into the original")
         default: format = L("A highlight deleted on page %2$ld of “%1$@” can’t be saved into the original")
         }
         alert.messageText = String(format: format, session.title, change.pageIndex + 1)
@@ -2020,6 +2212,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
 
     @objc func toggleMagnifier(_ sender: Any?) {
         guard current != nil else { return }
+        setPlacingNote(false)
         setMagnifying(!isMagnifying)
     }
 
@@ -2236,6 +2429,26 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         debugSendMouse(.leftMouseUp, at: NSPoint(x: line.maxX - 1, y: y))
     }
 
+    /// Presses at one point, drags in steps to another and lets go, as a sticky note is moved.
+    func debugDrag(from start: NSPoint, to end: NSPoint) {
+        debugSendMouse(.leftMouseDown, at: start)
+        for step in 1...8 {
+            let t = CGFloat(step) / 8
+            debugSendMouse(.leftMouseDragged, at: NSPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t))
+        }
+        debugSendMouse(.leftMouseUp, at: end)
+    }
+
+    /// In a walk-through: each sticky note on the page in view, with its square on the page.
+    var debugStickyNotes: String {
+        guard let session = current else { return "no document" }
+        return (0..<session.document.pageCount).flatMap { index in
+            (session.document.page(at: index)?.annotations ?? []).filter(MarkupEditor.isStickyNote).map {
+                "p\(index + 1) [\(Int($0.bounds.minX)),\(Int($0.bounds.minY)) \(Int($0.bounds.width))x\(Int($0.bounds.height))] shown-by-engine=\($0.shouldDisplay)"
+            }
+        }.joined(separator: "; ")
+    }
+
     func debugClick(at canvasPoint: NSPoint) {
         debugSendMouse(.leftMouseDown, at: canvasPoint)
         debugSendMouse(.leftMouseUp, at: canvasPoint)
@@ -2275,7 +2488,7 @@ final class ReaderWindowController: NSObject, NSToolbarDelegate, NSToolbarItemVa
         guard let session = current else { return false }
         for index in canvas.layout.pages(intersecting: scrollView.contentView.bounds) {
             guard let page = session.document.page(at: index) else { continue }
-            for annotation in page.annotations where MarkupEditor.isMark(annotation) && !(annotation.contents ?? "").isEmpty {
+            for annotation in page.annotations where MarkupEditor.hasNoteSign(annotation) {
                 let sign = canvas.noteSignRect(for: annotation, pageFrame: canvas.layout.frames[index], page: page)
                 debugClick(at: NSPoint(x: sign.midX, y: sign.midY))
                 return true

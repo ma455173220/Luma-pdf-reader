@@ -1,18 +1,21 @@
 import CoreGraphics
 import Foundation
 
-/// A highlight, underline or strikethrough to add to a page.
+/// A highlight, underline, strikethrough or standalone note to add to a page.
 public struct MarkupAddition {
     /// The kind of mark, named as the file names it (the annotation's subtype).
     public enum Kind: String, CaseIterable {
         case highlight = "Highlight"
         case underline = "Underline"
         case strikeOut = "StrikeOut"
+        /// A note placed anywhere on the page, not on text: PDF's "sticky note" (a text annotation),
+        /// shown as a small icon. Its one quad is the icon's square.
+        case note = "Text"
     }
 
     public var pageIndex: Int
     public var kind: Kind
-    /// One quad per line of marked text, in the page's own coordinates.
+    /// One quad per line of marked text, in the page's own coordinates. A note has one: its icon.
     public var quads: [MarkupQuad]
     public var red: Double
     public var green: Double
@@ -76,14 +79,15 @@ public enum NoteChange: Equatable {
 public enum MarkupChange {
     case add(MarkupAddition)
     /// Changes an existing highlight or underline: a new colour (nil keeps its colour and drawing as
-    /// they are), and its note. What is not changed is copied from the file untouched.
-    case modify(page: Int, original: ExistingMarkup, colour: MarkupColour?, note: NoteChange)
+    /// they are), and its note. A sticky note can also be moved to a new rectangle on its page, which
+    /// keeps its drawing. What is not changed is copied from the file untouched.
+    case modify(page: Int, original: ExistingMarkup, colour: MarkupColour?, note: NoteChange, moveTo: CGRect? = nil)
     case remove(page: Int, original: ExistingMarkup)
 
     public var pageIndex: Int {
         switch self {
         case .add(let addition): return addition.pageIndex
-        case .modify(let page, _, _, _), .remove(let page, _): return page
+        case .modify(let page, _, _, _, _), .remove(let page, _): return page
         }
     }
 }
@@ -362,14 +366,28 @@ public enum PDFAppendWriter {
                             removedNumbers.insert(popup.number)
                         }
 
-                    case .modify(_, let original, let colour, let note):
+                    case .modify(_, let original, let colour, let note, let moveTo):
+                        if let moveTo {
+                            guard original.kind == .note else { throw PDFAppendError.refused("only a note can be moved") }
+                            guard moveTo.width > 0, moveTo.height > 0,
+                                  MarkupAppearance.usable([moveTo.minX, moveTo.minY, moveTo.maxX, moveTo.maxY]) else {
+                                throw PDFAppendError.refused("the note's new place is not usable")
+                            }
+                        }
                         let target = try find(original, among: existing, claimed: claimed, claimedPlaces: claimedPlaces, in: structure)
                         claimedPlaces.insert(target.place)
                         if let number = target.number { claimed.insert(number) }
-                        let rect = try annotationRect(target.value, in: structure) ?? original.rect
+                        let rect = try moveTo ?? annotationRect(target.value, in: structure) ?? original.rect
                         var replaced: Set<String> = ["M"]
                         var additions = " /M (\(stamp))"
                         var drawingNumber: Int?
+                        if let moveTo {
+                            // Moved: only a new rectangle. Readers fit the note's drawing, whatever it is,
+                            // to its rectangle, so the drawing stays as the file has it. (Its pop-up
+                            // window, if it has one, stays where it was.)
+                            replaced.insert("Rect")
+                            additions += " /Rect [\(n(moveTo.minX)) \(n(moveTo.minY)) \(n(moveTo.maxX)) \(n(moveTo.maxY))]"
+                        }
                         if let colour {
                             // Drawn over the lines the file records for it, inside the rectangle it already has.
                             let quadNumbers = try target.value["QuadPoints"].map { try structure.resolve($0) }?.array?.compactMap(\.number)
@@ -404,7 +422,8 @@ public enum PDFAppendWriter {
                         }
                         body.append(contentsOf: Array((additions + " >>").utf8))
                         let keptNote = note == .unchanged ? target.value["Contents"].map { Array($0.raw) } : nil
-                        let rectBytes = target.value["Rect"].map { Array($0.raw) } ?? []
+                        let rectBytes = moveTo.map { Array("[\(n($0.minX)) \(n($0.minY)) \(n($0.maxX)) \(n($0.maxY))]".utf8) }
+                            ?? target.value["Rect"].map { Array($0.raw) } ?? []
                         func check(_ location: Expectation.Location) -> Expectation {
                             .changed(location, rect: rectBytes, colour: colour, drawing: drawingNumber,
                                      note: note == .unchanged ? keptNote : writtenNote, noteKept: note == .unchanged)
@@ -535,8 +554,12 @@ public enum PDFAppendWriter {
             guard value["Subtype"]?.name == original.kind.rawValue,
                   let box = try value["Rect"].map({ try structure.resolve($0) })?.array?.compactMap(\.number), box.count == 4 else { continue }
             let rect = CGRect(x: min(box[0], box[2]), y: min(box[1], box[3]), width: abs(box[2] - box[0]), height: abs(box[3] - box[1]))
-            let close = abs(rect.minX - original.rect.minX) <= 0.5 && abs(rect.minY - original.rect.minY) <= 0.5
-                && abs(rect.maxX - original.rect.maxX) <= 0.5 && abs(rect.maxY - original.rect.maxY) <= 0.5
+            // The system engine reads a sticky note as a 24-point square hanging from the top-left
+            // corner of its rectangle, whatever its size in the file: that corner is what finds it.
+            let close = original.kind == .note
+                ? abs(rect.minX - original.rect.minX) <= 0.5 && abs(rect.maxY - original.rect.maxY) <= 0.5
+                : abs(rect.minX - original.rect.minX) <= 0.5 && abs(rect.minY - original.rect.minY) <= 0.5
+                    && abs(rect.maxX - original.rect.maxX) <= 0.5 && abs(rect.maxY - original.rect.maxY) <= 0.5
             if close { matches.append((place, item.reference?.number, value)) }
         }
         guard !matches.isEmpty else { throw PDFAppendError.refused("the annotation to change is not in the file") }
@@ -577,8 +600,8 @@ public enum PDFAppendWriter {
         case gone(page: Int, raw: [UInt8])
         /// A new mark: its kind, rectangle, drawing and note (the exact bytes written, or none).
         case added(Int, MarkupAddition.Kind, rect: CGRect, drawing: Int, contents: [UInt8]?)
-        /// A changed mark: its rectangle unchanged (raw bytes), its new colour and drawing if the colour
-        /// changed, and its note: the bytes it must have (the file's own, when kept), or none.
+        /// A changed mark: its rectangle (raw bytes: the file's own, or the new one of a moved note), its
+        /// new colour and drawing if the colour changed, and its note: the bytes it must have (the file's own, when kept), or none.
         case changed(Location, rect: [UInt8], colour: MarkupColour?, drawing: Int?, note: [UInt8]?, noteKept: Bool)
 
         /// Where a changed mark is: an object of its own listed on a page, or written straight into
@@ -657,7 +680,11 @@ public enum PDFAppendWriter {
                         guard read.count == 3, abs(read[0] - colour.red) < 0.001, abs(read[1] - colour.green) < 0.001, abs(read[2] - colour.blue) < 0.001 else {
                             throw PDFAppendError.selfCheckFailed("changed annotation does not read back as changed")
                         }
-                        guard let drawing, annotation["AP"]?["N"]?.reference?.number == drawing,
+                        guard drawing != nil else { throw PDFAppendError.selfCheckFailed("changed annotation's drawing does not read back") }
+                    }
+                    if let drawing {
+                        // Recoloured: its new drawing, over its rectangle.
+                        guard annotation["AP"]?["N"]?.reference?.number == drawing,
                               let frame = try annotationRect(annotation, in: result), try drawingIsSound(drawing, frame: frame) else {
                             throw PDFAppendError.selfCheckFailed("changed annotation's drawing does not read back")
                         }
@@ -694,7 +721,12 @@ public enum PDFAppendWriter {
         let corners = addition.quads.flatMap(\.points).flatMap { [$0.x, $0.y] }
         var body = "<< /Type /Annot /Subtype /\(addition.kind.rawValue)"
         body += " /Rect [\(n(bounds.minX)) \(n(bounds.minY)) \(n(bounds.maxX)) \(n(bounds.maxY))]"
-        body += " /QuadPoints [\(corners.map(n).joined(separator: " "))]"
+        if addition.kind == .note {
+            // A sticky note covers no text: no lines, only the icon other readers show it with.
+            body += " /Name /Comment"
+        } else {
+            body += " /QuadPoints [\(corners.map(n).joined(separator: " "))]"
+        }
         body += " /C [\(c(addition.red)) \(c(addition.green)) \(c(addition.blue))] /F 4"
         body += " /NM (\(UUID().uuidString)) /M (\(stamp))"
         body += " /AP << /N \(drawingNumber) 0 R >>"
